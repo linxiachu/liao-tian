@@ -1333,7 +1333,7 @@ async function handleSession(request, env) {
 
   // 访客用户名门禁：开启后，新访客必须先填用户名才建会话；老访客 token 命中不受影响
   if (!conv && s.visitor_name_required !== '0' && !name) {
-    return fail('请输入您的用户名', 403, 'visitor_name_required');
+    return fail('请输入您的机型', 403, 'visitor_name_required');
   }
 
   // 前台访问口令：开启后，没有有效 token 的新访客必须输入口令，否则不建会话。
