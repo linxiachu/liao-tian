@@ -483,8 +483,8 @@ async function handleApi(request, env, url, ctx) {
     return json({
       ok: true,
       ts: now(),
-      version: 'v4.5-2026-12-28',
-      features: ['avatar', 'geo', 'autoReply', 'sound', 'customSound', 'contact', 'pushMulti', 'export', 'embed', 'closing', 'mergeIp', 'visitPasscode', 'bootSplash', 'i18n', 'intlContact', 'autoTranslate', 'telegramPush', 'd1ChunkedImages'],
+      version: 'v4.8-2026-12-28',
+      features: ['avatar', 'geo', 'autoReply', 'sound', 'customSound', 'contact', 'pushMulti', 'export', 'embed', 'closing', 'mergeIp', 'visitPasscode', 'bootSplash', 'i18n', 'intlContact', 'autoTranslate', 'telegramPush', 'd1ChunkedImages', 'd1ImageRetry', 'imageSelfHeal', 'visitorNameGate'],
       ai: !!(env.AI && env.AI.run),
       storage: env.BUCKET ? 'r2+d1' : 'd1',
     });
@@ -507,6 +507,7 @@ async function handleApi(request, env, url, ctx) {
   if (path === '/api/stats' && method === 'GET') return handleStats(request, env);
   if (path === '/api/cleanup' && method === 'POST') return handleCleanup(request, env);
 
+  if (path === '/api/visitor-config' && method === 'GET') return handleVisitorConfig(env);
   if (path === '/api/session' && method === 'POST') return handleSession(request, env);
 
   if (path === '/api/conversations' && method === 'GET') {
@@ -520,6 +521,9 @@ async function handleApi(request, env, url, ctx) {
 
   const msgAction = path.match(/^\/api\/messages\/(\d+)\/(recall|delete)$/);
   if (msgAction && method === 'POST') return handleMessageAction(request, env, Number(msgAction[1]), msgAction[2]);
+
+  const repairMatch = path.match(/^\/api\/messages\/(\d+)\/repair-image$/);
+  if (repairMatch && method === 'POST') return handleRepairImage(request, env, Number(repairMatch[1]));
 
   const remarkMatch = path.match(/^\/api\/conversations\/([a-zA-Z0-9_-]+)\/remark$/);
   if (remarkMatch && method === 'POST') return handleRemark(request, env, remarkMatch[1]);
@@ -551,6 +555,7 @@ async function handleApi(request, env, url, ctx) {
   if (path === '/api/avatar' && method === 'POST') return handleAvatar(request, env);
   if (path === '/api/avatar/clear' && method === 'POST') return handleAvatarClear(request, env);
   if (path === '/api/sound' && method === 'POST') return handleSoundUpload(request, env);
+  if (path.startsWith('/api/file-diag/') && method === 'GET') return handleFileDiag(request, env, path.slice('/api/file-diag/'.length));
   if (path.startsWith('/api/file/') && method === 'GET') return handleFile(env, path.slice('/api/file/'.length));
 
   if (path === '/api/read' && method === 'POST') return handleRead(request, env, url);
@@ -655,6 +660,7 @@ async function noteTranslate(env, ok, error = '') {
 
 const publicSettings = (s) => ({
   shopName: s.shop_name || '在线客服',
+  visitorNameRequired: s.visitor_name_required !== '0',
   welcomeEnabled: s.welcome_enabled === '1',
   welcomeText: s.welcome_text || '',
   welcomeFrom: s.welcome_from || '客服',
@@ -792,6 +798,7 @@ async function handleSaveSettings(request, env) {
     if (!Number.isFinite(n) || n < 0 || n > 720) return fail('同 IP 合并时间窗口需在 0～720 小时之间', 400, 'bad_range');
     patch.merge_window_hours = String(n);
   }
+  if (body.visitorNameRequired !== undefined) patch.visitor_name_required = body.visitorNameRequired ? '1' : '0';
   if (body.visitPasscodeEnabled !== undefined) patch.visit_passcode_enabled = body.visitPasscodeEnabled ? '1' : '0';
   if (body.newVisitPasscode !== undefined && String(body.newVisitPasscode).trim()) {
     const v = String(body.newVisitPasscode).trim();
@@ -1294,6 +1301,17 @@ function noteVisitOk(ip) {
   visitFails.delete(ip || 'unknown');
 }
 
+// 访客入口配置：不建会话、不需要登录，用于首页判断是否需要先输入用户名/口令
+async function handleVisitorConfig(env) {
+  const s = await getSettings(env);
+  return json({
+    ok: true,
+    shop: localizeShop(s.shop_name || '在线客服', 'zh'),
+    visitorNameRequired: s.visitor_name_required !== '0',
+    visitPasscodeEnabled: s.visit_passcode_enabled === '1' && !!s.visit_passcode_hash,
+  });
+}
+
 async function handleSession(request, env) {
   const body = await safeBody(request);
   const token = typeof body.token === 'string' ? body.token.trim() : '';
@@ -1311,6 +1329,11 @@ async function handleSession(request, env) {
       const link = await env.DB.prepare('SELECT conv_id FROM visitor_links WHERE token = ?').bind(token).first();
       if (link) conv = await env.DB.prepare('SELECT * FROM conversations WHERE id = ?').bind(link.conv_id).first();
     }
+  }
+
+  // 访客用户名门禁：开启后，新访客必须先填用户名才建会话；老访客 token 命中不受影响
+  if (!conv && s.visitor_name_required !== '0' && !name) {
+    return fail('请输入您的用户名', 403, 'visitor_name_required');
   }
 
   // 前台访问口令：开启后，没有有效 token 的新访客必须输入口令，否则不建会话。
@@ -2205,6 +2228,43 @@ async function handleMessageAction(request, env, id, action) {
   return json({ ok: true, id, action: 'recall', status: 'recalled' });
 }
 
+// 裂图自愈：发送方会话里还留着原图 Blob 时，可重新上传并替换这条消息的图片 key
+async function handleRepairImage(request, env, id) {
+  const ident = await identify(request, env);
+  if (!ident) return fail('未登录', 401, 'unauthorized');
+  const msg = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first();
+  if (!msg || msg.type !== 'image') return fail('图片消息不存在', 404, 'not_found');
+  if (ident.role === 'visitor' && msg.conv_id !== ident.convId) return fail('无权操作该消息', 403, 'forbidden');
+  if (msg.sender !== ident.role) return fail('只能修复自己发送的图片', 403, 'forbidden');
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return fail('上传数据解析失败，请重试', 400, 'bad_form');
+  }
+  const file = form.get('file');
+  if (!file || typeof file === 'string') return fail('未收到文件', 400, 'no_file');
+  const maxMb = Number(env.MAX_IMAGE_MB || 5);
+  if (file.size > maxMb * 1024 * 1024) return fail(`图片过大，请压缩到 ${maxMb}MB 以内`, 413, 'too_large');
+  const mime = file.type || 'image/jpeg';
+  const ext = IMAGE_TYPES[mime];
+  if (!ext) return fail('只支持 JPG / PNG / GIF / WebP 图片', 415, 'unsupported_type');
+
+  const key = `${msg.conv_id}/${uid(28)}.${ext}`;
+  const storage = await storeImageBuffer(env, key, mime, await file.arrayBuffer());
+  if (storage === 'too_large') return fail('图片过大（无 R2 时单张上限 5MB），请压缩后再发', 413, 'too_large_for_d1');
+  if (storage !== 'r2') {
+    const check = await env.DB.prepare('SELECT id FROM files WHERE id = ?').bind(key).first();
+    if (!check) throw new Error('图片写入数据库后校验失败，请重试');
+  }
+  await env.DB.prepare('UPDATE messages SET file_key = ?, file_size = ?, updated_at = ? WHERE id = ?')
+    .bind(key, file.size, now(), id)
+    .run();
+  if (msg.file_key && msg.file_key !== key) await removeStoredFile(env, msg.file_key);
+  return json({ ok: true, id, key, fileKey: key });
+}
+
 async function handleRead(request, env, url) {
   const ident = await identify(request, env);
   if (!ident) return fail('未登录', 401, 'unauthorized');
@@ -2247,15 +2307,19 @@ async function storeImageBuffer(env, key, mime, buffer) {
   const hardLimit = Math.min(Math.max(maxMb, 1), D1_CHUNKED_MAX_BYTES / (1024 * 1024)) * 1024 * 1024;
   if (buffer.byteLength > hardLimit) return 'too_large';
 
-  // 小图沿用单行存储，和老版本数据结构完全兼容
+  // 小图沿用单行存储，和老版本数据结构完全兼容；若 D1 拒绝单行写入则自动转分片
   if (buffer.byteLength <= D1_MAX_FILE_BYTES) {
-    await env.DB.prepare('INSERT INTO files (id, mime, size, data, chunks, created_at) VALUES (?, ?, ?, ?, 0, ?)')
-      .bind(key, mime, buffer.byteLength, bytesToBase64(buffer), now())
-      .run();
-    return 'd1';
+    try {
+      await env.DB.prepare('INSERT INTO files (id, mime, size, data, chunks, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+        .bind(key, mime, buffer.byteLength, bytesToBase64(buffer), now())
+        .run();
+      return 'd1';
+    } catch (e) {
+      console.warn('D1 single-row insert failed, retry as chunks:', String(e && e.message));
+    }
   }
 
-  // 大图按片存进 D1，无需开通 R2：每片 base64 约 120KB，远低于单行限制
+  // 大图（或单行写入失败的小图）按片存进 D1，无需开通 R2：每片 base64 约 120KB
   const parts = [];
   for (let off = 0; off < buffer.byteLength; off += D1_CHUNK_RAW_BYTES) {
     parts.push(bytesToBase64(buffer.slice(off, off + D1_CHUNK_RAW_BYTES)));
@@ -2310,19 +2374,19 @@ async function serveStoredFile(env, key) {
   if (!row) return new Response('Not Found', { status: 404 });
   let bytes;
   if (row.data) {
-    bytes = base64ToBytes(row.data);
+    bytes = base64ToBytes(String(row.data).replace(/\s+/g, ''));
   } else if (row.chunks > 0) {
     const chunkRes = await env.DB.prepare('SELECT seq, data FROM file_chunks WHERE file_id = ? ORDER BY seq ASC')
       .bind(key)
       .all();
     const list = (chunkRes && chunkRes.results) || [];
     if (list.length !== row.chunks) return new Response('Not Found', { status: 404 });
-    bytes = base64ToBytes(list.map((r) => r.data).join(''));
+    bytes = base64ToBytes(list.map((r) => String(r.data || '').replace(/\s+/g, '')).join(''));
   } else {
     return new Response('Not Found', { status: 404 });
   }
   return new Response(bytes, {
-    headers: { ...commonHeaders, 'content-type': row.mime || 'image/jpeg' },
+    headers: { ...commonHeaders, 'content-type': row.mime || 'image/jpeg', 'content-length': String(bytes.byteLength) },
   });
 }
 
@@ -2356,6 +2420,11 @@ async function handleUpload(request, env, url, ctx) {
   if (storage === 'too_large') {
     return fail('图片过大（无 R2 时单张上限 5MB），请压缩后再发', 413, 'too_large_for_d1');
   }
+  // 写后立刻校验：确保 D1 里真的落了这条记录，避免产生「消息发出但图片裂开」的孤儿消息
+  if (storage !== 'r2') {
+    const check = await env.DB.prepare('SELECT id FROM files WHERE id = ?').bind(key).first();
+    if (!check) throw new Error('图片写入数据库后校验失败，请重试');
+  }
   return json({ key, size: file.size, type: mime, storage });
 }
 
@@ -2370,6 +2439,52 @@ async function handleFile(env, encodedKey) {
     return new Response('Not Found', { status: 404 });
   }
   return serveStoredFile(env, key);
+}
+
+// 客服排障用：输入裂图的 /api/file/<key> 地址，直接看 D1 里到底存了什么
+async function handleFileDiag(request, env, encodedKey) {
+  const ident = await identify(request, env);
+  if (!ident || ident.role !== 'agent') return fail('未登录', 401, 'unauthorized');
+  let key = '';
+  try {
+    key = decodeURIComponent(encodedKey);
+  } catch {
+    return fail('图片地址无效', 400, 'bad_key');
+  }
+  const keyOk = /^[a-zA-Z0-9-]+\/[a-f0-9]+\.(jpg|png|gif|webp|avif|mp3|m4a|ogg|wav|aac)$/.test(key);
+  const row = keyOk ? await env.DB.prepare('SELECT mime, size, data, chunks, created_at FROM files WHERE id = ?').bind(key).first() : null;
+  const chunkRes = keyOk && row && row.chunks > 0
+    ? await env.DB.prepare('SELECT seq, data FROM file_chunks WHERE file_id = ? ORDER BY seq ASC').bind(key).all()
+    : null;
+  const chunks = (chunkRes && chunkRes.results) || [];
+  let decode = { ok: false, bytes: 0, magic: '', error: '' };
+  try {
+    const data = row && row.data
+      ? String(row.data).replace(/\s+/g, '')
+      : chunks.map((c) => String(c.data || '').replace(/\s+/g, '')).join('');
+    if (data) {
+      const b = base64ToBytes(data);
+      decode = {
+        ok: b.byteLength > 0,
+        bytes: b.byteLength,
+        magic: Array.from(b.slice(0, 4)).map((x) => x.toString(16).padStart(2, '0')).join(''),
+      };
+    }
+  } catch (e) {
+    decode.error = String(e && e.message);
+  }
+  const res = keyOk ? await serveStoredFile(env, key) : null;
+  return json({
+    ok: true,
+    key,
+    keyOk,
+    r2: !!env.BUCKET,
+    fileRow: row ? { mime: row.mime, size: row.size, dataLen: row.data ? String(row.data).length : 0, chunks: row.chunks, createdAt: row.created_at } : null,
+    chunkRows: chunkRes ? { count: chunks.length, seqs: chunks.map((c) => c.seq) } : null,
+    decode,
+    serveStatus: res ? res.status : 404,
+    serveContentType: res ? res.headers.get('content-type') : '',
+  });
 }
 
 async function handleAvatar(request, env) {
