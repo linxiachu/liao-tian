@@ -128,37 +128,68 @@ const clockTime = (ts) => {
 
 const EMOJI_ONLY = /^[\p{Extended_Pictographic}\u200d\uFE0F\s]+$/u;
 
-/* 图片压缩：手机原图常 5MB，压到长边 1400、控制在 400KB 内 */
+/* 图片压缩：手机原图常 5MB，压到长边 1400、尽量控制在 400KB 内；
+   即使压缩失败或遇到 GIF，后端 D1 分片也能接住 5MB 以内的图片 */
 async function shrinkImage(file, maxDim = 1400, targetBytes = 400 * 1024) {
-  if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
+  if (!file.type.startsWith('image/')) return file;
+  const HARD_LIMIT = 4.8 * 1024 * 1024;
+  if (file.type !== 'image/gif' && file.size <= targetBytes) return file;
 
-  let bitmap;
+  let bitmap = null;
+  let objectUrl = '';
   try {
-    bitmap = await createImageBitmap(file);
+    if (typeof createImageBitmap === 'function') bitmap = await createImageBitmap(file);
   } catch {
+    /* 部分浏览器 / 特殊 EXIF 会失败，下面用 Image 兜底 */
+  }
+  if (!bitmap) {
+    try {
+      objectUrl = URL.createObjectURL(file);
+      bitmap = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = objectUrl;
+      });
+    } catch {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      return file;
+    }
+  }
+  const w = bitmap.width || bitmap.naturalWidth;
+  const h = bitmap.height || bitmap.naturalHeight;
+  if (!w || !h) {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
     return file;
   }
-  if (!bitmap.width || !bitmap.height) return file;
-
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  if (scale === 1 && file.size <= targetBytes) return file;
+  if (file.type !== 'image/gif' && Math.max(w, h) <= maxDim && file.size <= targetBytes) {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    return file;
+  }
 
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
   const ctx = canvas.getContext('2d');
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-
-  let quality = 0.82;
+  let scale = Math.min(1, maxDim / Math.max(w, h));
   let blob = null;
-  for (let i = 0; i < 5; i++) {
-    blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', quality));
-    if (!blob) break;
-    if (blob.size <= targetBytes) break;
-    quality -= 0.12;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    let quality = 0.82;
+    for (let i = 0; i < 5; i++) {
+      blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', quality));
+      if (!blob) break;
+      if (blob.size <= targetBytes) break;
+      quality -= 0.12;
+    }
+    if (blob && blob.size <= targetBytes) break;
+    scale *= 0.8;
   }
-  if (blob && (blob.size < file.size || file.size > targetBytes)) {
-    blob.name = 'photo.jpg';
+  if (typeof bitmap.close === 'function') bitmap.close();
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  if (blob && blob.size <= HARD_LIMIT && (blob.size < file.size || file.size > targetBytes)) {
     return blob;
   }
   return file;

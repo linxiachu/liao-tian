@@ -1834,3 +1834,202 @@ select.field-input {
   font-family: inherit;
   line-height: 1.4;
 }
+
+/* ============================================================
+   手机端客服后台适配增强（<=760px）
+   目标：单栏切换不溢出、顶部操作按钮可点、信息栏不挤占聊天区、弹窗全宽可滚动
+   ============================================================ */
+@media (max-width: 760px) {
+  html,
+  body.page-agent {
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .login-card {
+    margin: 0 12px;
+  }
+
+  .agent-app {
+    height: 100dvh;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sidebar {
+    min-width: 0;
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .sidebar-head {
+    padding: 12px 14px 10px;
+  }
+
+  .sidebar-tools {
+    padding: 8px 12px;
+  }
+
+  .conv-item {
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    padding: 11px 13px;
+    gap: 8px;
+  }
+
+  .sidebar-foot {
+    flex-wrap: wrap;
+    justify-content: space-around;
+    padding: 10px 8px calc(10px + env(safe-area-inset-bottom));
+  }
+  .sidebar-foot .text-link {
+    padding: 4px 6px;
+    white-space: nowrap;
+  }
+
+  /* 聊天页全屏抽屉 */
+  .agent-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    padding-top: env(safe-area-inset-top);
+    transform: translateX(100%);
+    transition: transform 0.22s ease;
+  }
+  .agent-app.mobile-open .agent-pane {
+    transform: translateX(0);
+  }
+
+  /* 顶部：标题独占一行，操作按钮排到第二行，避免横向溢出 */
+  .agent-pane-head {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 10px;
+  }
+  .agent-pane-head .back-btn {
+    display: grid;
+    order: 1;
+    width: 32px;
+    height: 32px;
+    flex: 0 0 auto;
+  }
+  .agent-pane-head .pane-titles {
+    order: 2;
+    flex: 1 1 calc(100% - 44px);
+    min-width: 0;
+  }
+  .agent-pane-head .pane-name {
+    font-size: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-pane-head .pane-sub {
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-pane-head .text-link,
+  .agent-pane-head .rename-btn {
+    order: 3;
+    flex: 0 0 auto;
+    margin-right: 0;
+    font-size: 11px;
+    padding: 5px 8px;
+    height: 28px;
+    line-height: 18px;
+    white-space: nowrap;
+  }
+  .agent-pane-head .rename-btn {
+    width: 28px;
+    height: 28px;
+    margin-left: auto;
+  }
+  .agent-pane-head .text-link[hidden],
+  .agent-pane-head .rename-btn[hidden] {
+    display: none !important;
+  }
+
+  /* 访客信息条：紧凑两列 + 限高滚动，不把聊天区挤没 */
+  .pane-geo {
+    padding: 7px 10px;
+    max-height: 92px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pane-geo .geo-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 3px 10px;
+  }
+  .pane-geo .geo-item {
+    font-size: 11px;
+    line-height: 16px;
+  }
+  .pane-geo .geo-item.geo-wide {
+    grid-column: 1 / -1;
+  }
+  .pane-geo .geo-k {
+    font-size: 10px;
+    line-height: 16px;
+    padding: 0 4px;
+  }
+  .pane-geo .geo-v {
+    line-height: 16px;
+  }
+
+  .composer {
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .composer-field textarea {
+    font-size: 16px;
+  }
+  .bubble.img-bubble img {
+    max-height: 45vh;
+  }
+}
+
+@media (max-width: 520px) {
+  /* 设置 / 备注弹窗改为底部抽屉，底部操作栏固定，长表单也能轻松点保存 */
+  .modal-mask {
+    padding: 0;
+    place-items: end stretch;
+  }
+  .modal {
+    max-width: none;
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: 16px 16px 0 0;
+  }
+  .modal-head {
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+    z-index: 2;
+  }
+  .modal-foot {
+    position: sticky;
+    bottom: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  .modal input,
+  .modal textarea,
+  .modal select,
+  .search-box input {
+    font-size: 16px;
+  }
+  .switch-row {
+    gap: 10px;
+  }
+  .switch-desc {
+    font-size: 11px;
+  }
+  .usage-row,
+  .sound-row {
+    flex-wrap: wrap;
+  }
+  .sound-row .btn-ghost,
+  .sound-count {
+    flex: 1 1 auto;
+  }
+}
