@@ -57,6 +57,7 @@ const UI_TEXT = {
     chooseImage: '请选择图片文件',
     uploading: '上传中…',
     chatImage: '聊天图片',
+    imgRetry: '图片加载失败\n点击重试',
     showOriginal: '查看原文',
     showTranslation: '查看译文',
     trTag: '自动翻译',
@@ -91,6 +92,7 @@ const UI_TEXT = {
     chooseImage: 'Please choose an image file',
     uploading: 'Uploading…',
     chatImage: 'Chat image',
+    imgRetry: 'Image failed to load\nTap to retry',
     showOriginal: 'Show original',
     showTranslation: 'Show translation',
     trTag: 'Auto-translated',
@@ -209,6 +211,50 @@ export function toast(msg) {
   el._t = setTimeout(() => el.classList.remove('show'), 2400);
 }
 
+// 图片加载容错：D1 直存偶发 404/超时时自动重试（带 cache-buster），彻底失败给出可点击重试占位
+function attachImageResilience(img, src, fallbackText, onFinalFail) {
+  img.loading = 'eager';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  let baseSrc = src;
+  let attempt = 0;
+  let timer = null;
+  const bustUrl = (n) => (n ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}r=${n}-${Date.now()}` : baseSrc);
+  const setSrc = (s) => { baseSrc = s; attempt = 0; img.src = s; };
+  img.addEventListener('error', () => {
+    if (img.dataset.failed === '1') return;
+    if (attempt < 2) {
+      attempt += 1;
+      clearTimeout(timer);
+      timer = setTimeout(() => { img.src = bustUrl(attempt); }, attempt * 800);
+      return;
+    }
+    if (onFinalFail) {
+      Promise.resolve(onFinalFail()).then((fixed) => {
+        if (!fixed) showFailed();
+      }).catch(() => showFailed());
+      return;
+    }
+    showFailed();
+  });
+  function showFailed() {
+    img.dataset.failed = '1';
+    img.classList.add('img-failed');
+    img.removeAttribute('src');
+    img.alt = fallbackText;
+    img.title = fallbackText;
+  }
+  img.addEventListener('click', (e) => {
+    if (img.dataset.failed !== '1') return;
+    e.stopPropagation();
+    attempt = 0;
+    img.dataset.failed = '';
+    img.classList.remove('img-failed');
+    img.src = bustUrl(1);
+  });
+  return { setSrc };
+}
+
 function openLightbox(src) {
   let box = document.getElementById('lightbox');
   if (!box) {
@@ -270,6 +316,19 @@ export function createChatHost(opts) {
   let timer = null;
   let sending = false;
   let stick = true;
+  // 仅本会话内存缓存最近发出的原图，用于裂图时自动重传修复（不落盘、不跨刷新）
+  const uploadedBlobs = new Map();
+  function cacheUploadedBlob(key, blob) {
+    if (!key || !blob) return;
+    let total = 0;
+    for (const [k, v] of uploadedBlobs) total += v.size;
+    while (uploadedBlobs.size > 0 && (uploadedBlobs.size >= 20 || total + blob.size > 25 * 1024 * 1024)) {
+      const oldest = uploadedBlobs.keys().next().value;
+      total -= uploadedBlobs.get(oldest).size;
+      uploadedBlobs.delete(oldest);
+    }
+    uploadedBlobs.set(key, blob);
+  }
 
   /* ------------------------------- 骨架 ------------------------------- */
   root.innerHTML = `
@@ -331,7 +390,29 @@ export function createChatHost(opts) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || S.uploadFail);
+    cacheUploadedBlob(data.key, blob);
     return data;
+  }
+
+  // 裂图自愈：同一会话内还留着原图时，重新上传并替换这条消息的图片 key
+  async function repairImage(m, img, setSrc) {
+    const blob = uploadedBlobs.get(m.fileKey);
+    if (!blob || !m.id) return false;
+    const fd = new FormData();
+    const ext = ((blob.type || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+    fd.append('file', blob, `photo-${Date.now()}.${ext}`);
+    const res = await fetch(`/api/messages/${m.id}/repair-image`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.fileKey) return false;
+    m.fileKey = data.fileKey;
+    patchLocal(m.id, { fileKey: data.fileKey, fileSize: data.size || blob.size });
+    cacheUploadedBlob(data.fileKey, blob);
+    setSrc(`/api/file/${data.fileKey}?r=fix-${Date.now()}`);
+    return true;
   }
 
   /* ------------------------------- 渲染 ------------------------------- */
@@ -399,13 +480,18 @@ export function createChatHost(opts) {
 
     if (m.type === 'image' && m.fileKey) {
       const img = document.createElement('img');
-      img.src = `/api/file/${m.fileKey}`;
+      const src = `/api/file/${m.fileKey}`;
       img.alt = S.chatImage;
-      img.loading = 'lazy';
-      img.addEventListener('click', () => openLightbox(img.src));
+      let setImgSrc;
+      const resilient = attachImageResilience(img, src, S.imgRetry, () => repairImage(m, img, setImgSrc));
+      setImgSrc = resilient.setSrc;
+      img.addEventListener('click', () => {
+        if (img.dataset.failed !== '1') openLightbox(img.src);
+      });
       img.addEventListener('load', () => {
         if (stick) toBottom();
       });
+      img.src = src;
       bubble.appendChild(img);
       if (m.body) {
         const cap = document.createElement('div');
