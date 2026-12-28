@@ -54,8 +54,11 @@ const IMAGE_TYPES = {
 };
 
 const MAX_TEXT_LEN = 1000;
-// D1 单行数据有体积上限，没配 R2 时用它兜底存图
+// D1 单行数据有体积上限：小图直接单行存，大图自动分片存，无需开 R2
 const D1_MAX_FILE_BYTES = 700 * 1024;
+const D1_CHUNK_RAW_BYTES = 90 * 1024; // 每片原始字节，base64 后约 120KB
+const D1_CHUNKED_MAX_BYTES = 5 * 1024 * 1024;
+const D1_BATCH_LIMIT = 80;
 
 // 免费额度口径（用于后台显示百分比，不是硬编码限制）
 const D1_FREE_BYTES = 5 * 1024 * 1024 * 1024;
@@ -219,7 +222,15 @@ const TABLES = [
      mime TEXT,
      size INTEGER,
      data TEXT,
+     chunks INTEGER NOT NULL DEFAULT 0,
      created_at INTEGER NOT NULL
+   )`,
+  // 无 R2 时，大于单行上限的图片按片存储，读取时按 seq 拼回
+  `CREATE TABLE IF NOT EXISTS file_chunks (
+     file_id TEXT NOT NULL,
+     seq INTEGER NOT NULL,
+     data TEXT NOT NULL,
+     PRIMARY KEY (file_id, seq)
    )`,
   // 访客 token → 会话 的映射：同一个会话可以被多个 token（多浏览器 / 清过缓存）认领
   `CREATE TABLE IF NOT EXISTS visitor_links (
@@ -256,10 +267,11 @@ const ALTERS = [
   'ALTER TABLE conversations ADD COLUMN visitor_lang TEXT',
   'ALTER TABLE messages ADD COLUMN body_tr TEXT',
   'ALTER TABLE messages ADD COLUMN tr_lang TEXT',
+  'ALTER TABLE files ADD COLUMN chunks INTEGER NOT NULL DEFAULT 0',
 ];
 
 // 改动了 DDL（TABLES / ALTERS / LATE_INDEXES）就把版本号加一，老库会自动补一遍
-const SCHEMA_VERSION = 'v4.0-schema-1';
+const SCHEMA_VERSION = 'v4.5-schema-1';
 
 async function ensureSchema(env) {
   if (schemaReady) return;
@@ -471,8 +483,8 @@ async function handleApi(request, env, url, ctx) {
     return json({
       ok: true,
       ts: now(),
-      version: 'v4.4-2026-12-21',
-      features: ['avatar', 'geo', 'autoReply', 'sound', 'customSound', 'contact', 'pushMulti', 'export', 'embed', 'closing', 'mergeIp', 'visitPasscode', 'bootSplash', 'i18n', 'intlContact', 'autoTranslate', 'telegramPush'],
+      version: 'v4.5-2026-12-28',
+      features: ['avatar', 'geo', 'autoReply', 'sound', 'customSound', 'contact', 'pushMulti', 'export', 'embed', 'closing', 'mergeIp', 'visitPasscode', 'bootSplash', 'i18n', 'intlContact', 'autoTranslate', 'telegramPush', 'd1ChunkedImages'],
       ai: !!(env.AI && env.AI.run),
       storage: env.BUCKET ? 'r2+d1' : 'd1',
     });
@@ -1015,6 +1027,7 @@ async function runCleanup(env, days) {
   const files = await env.DB.prepare(
     "DELETE FROM files WHERE id NOT IN (SELECT file_key FROM messages WHERE file_key IS NOT NULL AND file_key <> '')"
   ).run();
+  await env.DB.prepare('DELETE FROM file_chunks WHERE file_id NOT IN (SELECT id FROM files)').run();
   const convs = await env.DB.prepare(
     'DELETE FROM conversations WHERE updated_at < ? AND id NOT IN (SELECT DISTINCT conv_id FROM messages)'
   )
@@ -2230,11 +2243,36 @@ async function storeImageBuffer(env, key, mime, buffer) {
       console.warn('R2 put failed, fallback to D1:', String(e && e.message));
     }
   }
-  if (buffer.byteLength > D1_MAX_FILE_BYTES) return 'too_large';
-  await env.DB.prepare('INSERT INTO files (id, mime, size, data, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(key, mime, buffer.byteLength, bytesToBase64(buffer), now())
-    .run();
-  return 'd1';
+  const maxMb = Number(env.MAX_IMAGE_MB || 5);
+  const hardLimit = Math.min(Math.max(maxMb, 1), D1_CHUNKED_MAX_BYTES / (1024 * 1024)) * 1024 * 1024;
+  if (buffer.byteLength > hardLimit) return 'too_large';
+
+  // 小图沿用单行存储，和老版本数据结构完全兼容
+  if (buffer.byteLength <= D1_MAX_FILE_BYTES) {
+    await env.DB.prepare('INSERT INTO files (id, mime, size, data, chunks, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+      .bind(key, mime, buffer.byteLength, bytesToBase64(buffer), now())
+      .run();
+    return 'd1';
+  }
+
+  // 大图按片存进 D1，无需开通 R2：每片 base64 约 120KB，远低于单行限制
+  const parts = [];
+  for (let off = 0; off < buffer.byteLength; off += D1_CHUNK_RAW_BYTES) {
+    parts.push(bytesToBase64(buffer.slice(off, off + D1_CHUNK_RAW_BYTES)));
+  }
+  const stmts = [
+    env.DB.prepare('INSERT INTO files (id, mime, size, data, chunks, created_at) VALUES (?, ?, ?, NULL, ?, ?)')
+      .bind(key, mime, buffer.byteLength, parts.length, now()),
+  ];
+  for (let i = 0; i < parts.length; i++) {
+    stmts.push(
+      env.DB.prepare('INSERT INTO file_chunks (file_id, seq, data) VALUES (?, ?, ?)').bind(key, i, parts[i])
+    );
+  }
+  for (let i = 0; i < stmts.length; i += D1_BATCH_LIMIT) {
+    await env.DB.batch(stmts.slice(i, i + D1_BATCH_LIMIT));
+  }
+  return 'd1-chunks';
 }
 
 async function removeStoredFile(env, key) {
@@ -2246,6 +2284,7 @@ async function removeStoredFile(env, key) {
       console.warn('R2 delete failed:', String(e && e.message));
     }
   }
+  await env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(key).run();
   await env.DB.prepare('DELETE FROM files WHERE id = ?').bind(key).run();
 }
 
@@ -2267,9 +2306,22 @@ async function serveStoredFile(env, key) {
       console.warn('R2 get failed, try D1:', String(e && e.message));
     }
   }
-  const row = await env.DB.prepare('SELECT mime, data FROM files WHERE id = ?').bind(key).first();
-  if (!row || !row.data) return new Response('Not Found', { status: 404 });
-  return new Response(base64ToBytes(row.data), {
+  const row = await env.DB.prepare('SELECT mime, data, chunks FROM files WHERE id = ?').bind(key).first();
+  if (!row) return new Response('Not Found', { status: 404 });
+  let bytes;
+  if (row.data) {
+    bytes = base64ToBytes(row.data);
+  } else if (row.chunks > 0) {
+    const chunkRes = await env.DB.prepare('SELECT seq, data FROM file_chunks WHERE file_id = ? ORDER BY seq ASC')
+      .bind(key)
+      .all();
+    const list = (chunkRes && chunkRes.results) || [];
+    if (list.length !== row.chunks) return new Response('Not Found', { status: 404 });
+    bytes = base64ToBytes(list.map((r) => r.data).join(''));
+  } else {
+    return new Response('Not Found', { status: 404 });
+  }
+  return new Response(bytes, {
     headers: { ...commonHeaders, 'content-type': row.mime || 'image/jpeg' },
   });
 }
@@ -2302,7 +2354,7 @@ async function handleUpload(request, env, url, ctx) {
   const buffer = await file.arrayBuffer();
   const storage = await storeImageBuffer(env, key, mime, buffer);
   if (storage === 'too_large') {
-    return fail('图片仍然偏大，请换一张小一点的图或开启 R2 存储', 413, 'too_large_for_d1');
+    return fail('图片过大（无 R2 时单张上限 5MB），请压缩后再发', 413, 'too_large_for_d1');
   }
   return json({ key, size: file.size, type: mime, storage });
 }
@@ -2342,7 +2394,7 @@ async function handleAvatar(request, env) {
   const buffer = await file.arrayBuffer();
   const key = `avatar/${uid(28)}.${ext}`;
   const storage = await storeImageBuffer(env, key, mime, buffer);
-  if (storage === 'too_large') return fail('图片仍然偏大，请换一张小一点的图或开启 R2 存储', 413, 'too_large_for_d1');
+  if (storage === 'too_large') return fail('图片过大（无 R2 时单张上限 5MB），请换一张小图', 413, 'too_large_for_d1');
 
   const s = await getSettings(env);
   await removeStoredFile(env, s.agent_avatar_key);
