@@ -195,6 +195,17 @@
 
         <div class="switch-row" style="margin-top:16px">
           <div>
+            <div class="switch-title">访客进入前需输入用户名</div>
+            <div class="switch-desc">开启后，新访客须先填写自己的用户名/昵称才能进入聊天，客服会话列表直接显示该名字</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="set-name-required">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="switch-row" style="margin-top:16px">
+          <div>
             <div class="switch-title">访客访问口令</div>
             <div class="switch-desc">开启后，新访客必须先输入口令才能进入对话，避免陌生人刷出无用会话</div>
           </div>
@@ -1314,6 +1325,7 @@ settingsBtn.addEventListener('click', async () => {
     document.getElementById('set-merge-window').value = String(
       Number.isFinite(s.mergeWindowHours) ? s.mergeWindowHours : 24
     );
+    document.getElementById('set-name-required').checked = s.visitorNameRequired !== false;
     document.getElementById('set-visit-enabled').checked = !!s.visitPasscodeEnabled;
     document.getElementById('set-visit-code').value = '';
     document.getElementById('visit-code-hint').textContent = s.visitPasscodeSet
@@ -1371,6 +1383,7 @@ document.getElementById('settings-save').addEventListener('click', async () => {
     closingAutoMinutes: Math.floor(Number(document.getElementById('set-closing-auto').value || 0)),
     mergeSameIp: document.getElementById('set-merge-ip').checked,
     mergeWindowHours: Math.floor(Number(document.getElementById('set-merge-window').value || 0)),
+    visitorNameRequired: document.getElementById('set-name-required').checked,
     visitPasscodeEnabled: document.getElementById('set-visit-enabled').checked,
     autoCleanDays: Math.floor(Number(document.getElementById('set-clean-days').value || 0)),
     agentOnline: document.getElementById('set-online').checked,

@@ -24,6 +24,7 @@
           <span data-i18n="headSub">在线 · 留言后客服会尽快回复</span>
         </div>
       </div>
+      <button class="head-link name-chip" id="name-chip" type="button" hidden title="点击修改用户名"></button>
       <button class="head-link" id="contact-open" type="button" hidden data-i18n="contactOpen">留联系方式</button>
     </header>
 
@@ -65,6 +66,19 @@
     </div>
   </div>
 
+  <div class="name-modal" id="name-modal" hidden>
+    <div class="name-modal-card">
+      <h3 id="name-modal-title">修改用户名</h3>
+      <p id="name-modal-sub">修改后客服看到的名字会同步更新</p>
+      <input class="field-input" id="name-modal-input" type="text" maxlength="24" autocomplete="nickname" enterkeyhint="go">
+      <div class="login-error" id="name-modal-error"></div>
+      <div class="name-modal-actions">
+        <button class="btn-ghost" id="name-modal-cancel" type="button" data-i18n="cancel">取消</button>
+        <button class="btn-primary" id="name-modal-save" type="button" data-i18n="save">保存</button>
+      </div>
+    </div>
+  </div>
+
   <noscript>
     <div style="padding:24px;text-align:center" data-i18n="noscript">请开启浏览器脚本后再使用在线客服。</div>
   </noscript>
@@ -73,6 +87,7 @@
 import { createChatHost } from '/assets/chat.js';
 
 const TOKEN_KEY = 'kefu_visitor_token';
+const NAME_KEY = 'kefu_visitor_name';
 
 /* ------------------------------ 语言识别 ------------------------------ */
 // 优先级：网址 ?lang=en / ?lang=zh  >  浏览器语言（zh* 用中文，其余一律英文）
@@ -110,6 +125,16 @@ const I18N = {
     gateEmpty: '请输入访问口令',
     gateWrong: '访问口令不正确，请重试',
     gateRate: '口令尝试次数过多，请稍后再试',
+    nameTitle: '请输入您的用户名',
+    nameSub: '填写昵称后即可开始与客服对话',
+    phName: '请输入用户名 / 昵称',
+    nameEnter: '进入聊天',
+    nameEmpty: '请输入用户名',
+    nameModalTitle: '修改用户名',
+    nameModalSub: '修改后客服看到的名字会同步更新',
+    nameSaved: '用户名已更新',
+    cancel: '取消',
+    save: '保存',
     emptyChat: '您好，有任何问题都可以在这里留言，客服会尽快回复（支持图片和表情）',
     submitFail: (s) => `提交失败（${s}）`,
     toastContactSaved: '已收到您的联系方式，客服会尽快联系您',
@@ -143,6 +168,16 @@ const I18N = {
     gateEmpty: 'Please enter the access code',
     gateWrong: 'Incorrect access code. Please try again.',
     gateRate: 'Too many attempts. Please try again later.',
+    nameTitle: 'Enter your name',
+    nameSub: 'Enter your name to start chatting with support',
+    phName: 'Your name / nickname',
+    nameEnter: 'Start chat',
+    nameEmpty: 'Please enter your name',
+    nameModalTitle: 'Edit your name',
+    nameModalSub: 'Support will see your updated name',
+    nameSaved: 'Name updated',
+    cancel: 'Cancel',
+    save: 'Save',
     emptyChat: "Hi! Leave a message here and we'll get back to you soon (images and emoji supported).",
     submitFail: (s) => `Failed to send (${s})`,
     toastContactSaved: "Thanks! We've received your contact info and will reach out soon.",
@@ -200,6 +235,7 @@ const store = {
 };
 const host = document.getElementById('chat-host');
 let visitorToken = '';
+let visitorName = '';
 let contactEnabled = false;
 let contactKeys = LANG === 'en' ? ['email', 'whatsapp', 'telegram'] : ['phone', 'wechat', 'qq', 'email'];
 
@@ -254,7 +290,7 @@ function refFromQuery() {
   }
 }
 
-async function createSession(visitCode = '') {
+async function createSession(visitCode = '', name = '') {
   let lastError = null;
   for (let i = 0; i < 3; i++) {
     try {
@@ -263,6 +299,7 @@ async function createSession(visitCode = '') {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           token: store.get(TOKEN_KEY),
+          name,
           visitCode,
           lang: LANG,
           referer: refFromQuery() || document.referrer || location.href,
@@ -291,10 +328,81 @@ function gateErrorText(code, fallback) {
   if (code === 'visit_passcode_wrong') return T('gateWrong');
   if (code === 'visit_rate_limited') return LANG === 'en' ? T('gateRate') : fallback || T('gateRate');
   if (code === 'visit_passcode_required') return T('gateEmpty');
+  if (code === 'visitor_name_required') return T('nameEmpty');
   return fallback || '';
 }
 
-function showGate(message = '') {
+// 访客用户名入口：先填自己的名字，再建立会话进入聊天
+function showNameGate(message = '', needPasscode = false, initialName = '') {
+  host.innerHTML = `
+    <div class="visit-gate name-gate">
+      <div class="visit-gate-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20a7.5 7.5 0 0115 0"/></svg>
+      </div>
+      <h2></h2>
+      <p></p>
+      <input class="field-input" id="visitor-name" type="text" maxlength="24" autocomplete="nickname" enterkeyhint="go">
+      ${needPasscode ? '<input class="field-input" id="visit-code" type="password" maxlength="64" autocomplete="off" enterkeyhint="go">' : ''}
+      <button class="btn-primary visit-enter" id="visit-enter" type="button"></button>
+      <div class="login-error" id="visit-error"${message ? '' : ' style="display:none"'}></div>
+    </div>`;
+  host.querySelector('h2').textContent = T('nameTitle');
+  host.querySelector('.visit-gate p').textContent = T('nameSub');
+  const nameInput = host.querySelector('#visitor-name');
+  const codeInput = host.querySelector('#visit-code');
+  const btn = host.querySelector('#visit-enter');
+  const err = host.querySelector('#visit-error');
+  nameInput.placeholder = T('phName');
+  nameInput.value = initialName;
+  if (codeInput) codeInput.placeholder = T('phGate');
+  btn.textContent = T('nameEnter');
+  if (message) err.textContent = message;
+  const submit = async () => {
+    const name = nameInput.value.trim();
+    if (!name) {
+      err.textContent = T('nameEmpty');
+      err.style.display = 'block';
+      nameInput.focus();
+      return;
+    }
+    const code = codeInput ? codeInput.value.trim() : '';
+    if (codeInput && !code) {
+      err.textContent = T('gateEmpty');
+      err.style.display = 'block';
+      codeInput.focus();
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = T('verifying');
+    try {
+      const data = await createSession(code, name);
+      store.set(NAME_KEY, name);
+      await onSession(data);
+    } catch (e) {
+      err.textContent = gateErrorText(e.code, e.message) || T('gateWrong');
+      err.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = T('nameEnter');
+      if (e.code === 'visit_passcode_wrong') {
+        if (codeInput) codeInput.select();
+      } else {
+        nameInput.focus();
+      }
+    }
+  };
+  btn.addEventListener('click', submit);
+  [nameInput, codeInput].filter(Boolean).forEach((input) => {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
+  });
+  nameInput.focus();
+}
+
+function showGate(message = '', initialName = '') {
   host.innerHTML = `
     <div class="visit-gate">
       <div class="visit-gate-icon" aria-hidden="true">
@@ -325,7 +433,8 @@ function showGate(message = '') {
     btn.disabled = true;
     btn.textContent = T('verifying');
     try {
-      const data = await createSession(code);
+      const data = await createSession(code, initialName);
+      if (initialName) store.set(NAME_KEY, initialName);
       await onSession(data);
     } catch (e) {
       err.textContent = gateErrorText(e.code, e.message) || T('gateWrong');
@@ -373,6 +482,14 @@ function startAvatarSync() {
   });
 }
 
+function renderNameChip(name) {
+  const chip = document.getElementById('name-chip');
+  if (!chip) return;
+  visitorName = name || '';
+  chip.textContent = visitorName || T('nameModalTitle');
+  chip.hidden = !visitorName;
+}
+
 async function onSession(data) {
   store.set(TOKEN_KEY, data.token);
   if (data.shop) document.getElementById('shop-name').textContent = data.shop;
@@ -380,6 +497,9 @@ async function onSession(data) {
   visitorToken = data.token;
   contactEnabled = !!data.contactEnabled;
   document.getElementById('contact-open').hidden = !contactEnabled;
+  const name = (data.conv && (data.conv.visitorName || data.conv.name)) || store.get(NAME_KEY);
+  if (name) store.set(NAME_KEY, name);
+  renderNameChip(name);
 
   // 后台可设置「国内 / 外贸 / 自动」三种联系方式表单，这里按会话返回的模式渲染
   renderContactFields(data.contactMode === 'intl' ? ['email', 'whatsapp', 'telegram'] : data.contactMode === 'cn' ? ['phone', 'wechat', 'qq', 'email'] : contactKeys);
@@ -400,13 +520,53 @@ async function onSession(data) {
   if (data.blocked) applyBlockedUI();
 }
 
-async function boot() {
+async function fetchVisitorConfig() {
   try {
-    const data = await createSession();
+    const r = await fetch('/api/visitor-config', { cache: 'no-store' });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+async function boot() {
+  const cfg = await fetchVisitorConfig();
+  if (cfg && cfg.shop) document.getElementById('shop-name').textContent = cfg.shop;
+  const needName = !cfg || cfg.visitorNameRequired !== false;
+  const needPasscode = !!(cfg && cfg.visitPasscodeEnabled);
+  const qName = (qs.get('name') || '').trim().slice(0, 24);
+  const initialName = qName || store.get(NAME_KEY);
+
+  if (!needName) {
+    try {
+      const data = await createSession();
+      await onSession(data);
+    } catch (e) {
+      if (e && (e.code === 'visit_passcode_required' || e.code === 'visit_passcode_wrong' || e.code === 'visit_rate_limited')) {
+        showGate(gateErrorText(e.code, e.message));
+        return;
+      }
+      showError(e.message || T('networkFail'));
+    }
+    return;
+  }
+
+  if (!initialName) {
+    showNameGate('', needPasscode);
+    return;
+  }
+
+  try {
+    const data = await createSession('', initialName);
     await onSession(data);
   } catch (e) {
     if (e && (e.code === 'visit_passcode_required' || e.code === 'visit_passcode_wrong' || e.code === 'visit_rate_limited')) {
-      showGate(gateErrorText(e.code, e.message));
+      showGate(gateErrorText(e.code, e.message), initialName);
+      return;
+    }
+    if (e && e.code === 'visitor_name_required') {
+      showNameGate(T('nameEmpty'), needPasscode, initialName);
       return;
     }
     showError(e.message || T('networkFail'));
@@ -479,6 +639,72 @@ function applyBlockedUI() {
     b.disabled = true;
   });
 }
+
+/* ------------------------------ 修改用户名 ------------------------------ */
+const nameModal = document.getElementById('name-modal');
+const nameModalInput = document.getElementById('name-modal-input');
+const nameModalError = document.getElementById('name-modal-error');
+document.getElementById('name-modal-title').textContent = T('nameModalTitle');
+document.getElementById('name-modal-sub').textContent = T('nameModalSub');
+document.getElementById('name-modal-cancel').textContent = T('cancel');
+document.getElementById('name-modal-save').textContent = T('save');
+
+function closeNameModal() {
+  nameModal.hidden = true;
+  nameModalError.style.display = 'none';
+}
+document.getElementById('name-chip').addEventListener('click', () => {
+  nameModalInput.value = visitorName;
+  nameModalError.style.display = 'none';
+  nameModal.hidden = false;
+  nameModalInput.focus();
+  nameModalInput.select();
+});
+document.getElementById('name-modal-cancel').addEventListener('click', closeNameModal);
+nameModal.addEventListener('click', (e) => {
+  if (e.target === nameModal) closeNameModal();
+});
+async function saveVisitorName() {
+  const name = nameModalInput.value.trim();
+  nameModalError.style.display = 'none';
+  if (!name) {
+    nameModalError.textContent = T('nameEmpty');
+    nameModalError.style.display = 'block';
+    nameModalInput.focus();
+    return;
+  }
+  const btn = document.getElementById('name-modal-save');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: visitorToken, name, lang: LANG }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || T('submitFail')(res.status));
+    store.set(NAME_KEY, name);
+    renderNameChip(name);
+    closeNameModal();
+    const ok = document.createElement('div');
+    ok.className = 'contact-toast';
+    ok.textContent = T('nameSaved');
+    document.body.appendChild(ok);
+    setTimeout(() => ok.remove(), 2600);
+  } catch (e) {
+    nameModalError.textContent = e.message;
+    nameModalError.style.display = 'block';
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.getElementById('name-modal-save').addEventListener('click', saveVisitorName);
+nameModalInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    saveVisitorName();
+  }
+});
 
 boot();
 </script>
